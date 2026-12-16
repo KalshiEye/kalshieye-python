@@ -1,6 +1,8 @@
 # kalshieye
 
-Python client for Kalshi Eye flat files. Kalshi: daily Parquet for the order book (`book_l2`), 1-second top-10 book snapshots (`book_snap_1s`), top of book (`bbo`), one-minute bars (`bbo_1m`), trades, crypto spot (`spot`), and the reference tables (`markets`, `settlements`, `series`, `incidents`). Polymarket: `polymarket_l2`, `polymarket_trades`, `polymarket_fills`, `polymarket_markets`. Limitless: `limitless_l2`, `limitless_markets`. Chainlink prices: `chainlink`. `replay_book` rebuilds Kalshi books from `book_l2`.
+Python client for Kalshi Eye: 340B+ rows of Kalshi, Polymarket and Limitless order books and trades, plus Coinbase, Kraken, CF Benchmarks and Chainlink, as daily Parquet for pandas or Polars.
+
+Kalshi: the order book (`book_l2`), 1-second top-10 book snapshots (`book_snap_1s`), top of book (`bbo`), one-minute bars (`bbo_1m`), `trades`, crypto spot (`spot`), and the reference tables (`markets`, `settlements`, `series`, `incidents`). Polymarket: `polymarket_l2`, `polymarket_trades`, `polymarket_fills`, `polymarket_markets`, `polymarket_resolved`. Limitless: `limitless_l2`, `limitless_trades`, `limitless_markets`. Coinbase: `coinbase_book`, `coinbase_trades`. Kraken: `kraken_book`, `kraken_trades`. CF Benchmarks: `cf_index`. Chainlink: `chainlink`. `replay_book` rebuilds Kalshi books from `book_l2`.
 
 ```bash
 pip install "kalshieye[pandas]"      # or kalshieye[polars], or plain kalshieye
@@ -41,7 +43,7 @@ kx.csv(f["key"])
 # S3 sync (aws s3 sync, rclone, DuckDB, boto3) is coming soon: create_s3_key() answers 503 until then.
 ```
 
-- Files land under `dest` (default `kalshieye-data`) in the lake layout (`bbo_1m/date=2026-10-25/series=KXBTC15M/...parquet`), so DuckDB, Polars, and Spark can read the folder as a hive-partitioned dataset. `spot` and `chainlink` are partitioned by `asset=` instead of `series=`.
+- Files land under `dest` (default `kalshieye-data`) in the lake layout (`bbo_1m/date=2026-10-25/series=KXBTC15M/...parquet`), so DuckDB, Polars, and Spark can read the folder as a hive-partitioned dataset. `spot`, `chainlink`, `cf_index` and the Coinbase and Kraken files are partitioned by `asset=` instead of `series=`.
 - Every file is checked against its sha256. Files already on disk are skipped and do not count toward your monthly download allowance.
 - `series` accepts wildcards (`KXBTC*`). `categories` keeps the Kalshi series in those categories, named as `/api/v1/categories` returns them (`Crypto`, `Climate and Weather`, ...); an unknown one is an error, not an empty result. `tickers` picks the series files holding those markets, and `load` keeps only their rows.
 - Every call counts toward your plan's API limits (Explorer: 100 requests a day, 30 a minute); see https://kalshieye.com/docs/authentication/?utm_source=github&utm_medium=readme&utm_campaign=kalshieye-python.
