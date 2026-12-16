@@ -9,7 +9,7 @@ description = "Python client for Kalshi Eye: 340B+ rows of Kalshi, Polymarket an
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.9"
-keywords = ["kalshi", "prediction markets", "order book", "market data", "parquet"]
+keywords = ["kalshi", "polymarket", "limitless", "coinbase", "kraken", "chainlink", "prediction markets", "order book", "market data", "parquet"]
 classifiers = [
   "Programming Language :: Python :: 3",
   "Intended Audience :: Financial and Insurance Industry",
