@@ -17,5 +17,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install pytest .
+      - run: pip install pytest ".[backtest]"
       - run: pytest -q
+
+  engines:  # the backtest loaders in the engines they feed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest ".[nautilus,hftbacktest]"
+      - run: pytest -q -rs

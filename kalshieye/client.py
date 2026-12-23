@@ -3,11 +3,11 @@
     from kalshieye import Client
 
     kx = Client()                     # reads KALSHIEYE_API_KEY
-    kx.estimate(["bbo_1m"], "2026-10-13", "2026-10-13", series=["KXBTC*"])
-    paths = kx.download(["bbo_1m"], "2026-10-13", "2026-10-13", series=["KXBTC*"])   # ./kalshieye-data
-    df = kx.load("bbo_1m", "2026-10-13", "2026-10-13", series=["KXBTC15M"])   # pandas
-    df = kx.load("trades", "2026-10-13", "2026-10-13", tickers=["KXBTC15M-26OCT131200-00"])
-    zip_path = kx.bundle("KXBTC15M-26OCT131200")      # one event: the datasets on your plan
+    kx.estimate(["bbo_1m"], "2026-10-25", "2026-10-25", series=["KXBTC*"])
+    paths = kx.download(["bbo_1m"], "2026-10-25", "2026-10-25", series=["KXBTC*"])   # ./kalshieye-data
+    df = kx.load("bbo_1m", "2026-10-25", "2026-10-25", series=["KXBTC15M"])   # pandas
+    df = kx.load("trades", "2026-10-25", "2026-10-25", tickers=["KXBTC15M-26OCT251200-00"])
+    zip_path = kx.bundle("KXBTC15M-26OCT251200")      # one event: the datasets on your plan
 """
 
 from __future__ import annotations
@@ -20,11 +20,16 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
 DEFAULT_BASE_URL = "https://kalshieye.com"
 _LINK_BATCH = 200
+# A refusal for the plan's requests a minute, or a busy server, says in Retry-After when to ask again. The client waits
+# that long when it is a minute or less, and goes on; a longer wait (a daily cap, until 00:00 UTC) is raised at once.
+_RETRY_TRIES = 5
+_RETRY_MAX_S = 60.0
 
 
 class ApiError(RuntimeError):
@@ -42,12 +47,31 @@ class ApiError(RuntimeError):
         return self.detail.get("code") if isinstance(self.detail, dict) else None
 
 
+def _retry_after(exc: urllib.error.HTTPError) -> float | None:
+    """Seconds the server asked to wait (Retry-After); None when it didn't ask or asked for more than _RETRY_MAX_S."""
+    try:
+        wait = float((exc.headers or {}).get("Retry-After") or "")
+    except ValueError:
+        return None
+    return max(wait, 0.5) if wait <= _RETRY_MAX_S else None
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _patient(do: Callable[[], Any]) -> Any:
+    """``do()``, again for up to a second while Windows says another process has the file."""
+    for wait in (0.02, 0.05, 0.1, 0.2, 0.3, 0.4):
+        try:
+            return do()
+        except PermissionError:
+            time.sleep(wait)
+    return do()
 
 
 def _as_list(value: str | Iterable[str] | None) -> list[str]:
@@ -92,18 +116,23 @@ class Client:
         if body is not None:
             data = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as res:
-                raw = res.read()
-        except urllib.error.HTTPError as exc:
-            text = exc.read().decode("utf-8", errors="replace")
+        for tries in range(1, _RETRY_TRIES + 1):
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
-                detail = json.loads(text).get("detail", text)
-            except (json.JSONDecodeError, AttributeError):
-                detail = text
-            raise ApiError(exc.code, detail) from None
-        return json.loads(raw) if raw else None
+                with urllib.request.urlopen(req, timeout=self.timeout) as res:
+                    raw = res.read()
+                return json.loads(raw) if raw else None
+            except urllib.error.HTTPError as exc:
+                text = exc.read().decode("utf-8", errors="replace")
+                wait = _retry_after(exc) if exc.code in (429, 503) else None
+                if wait is None or tries == _RETRY_TRIES:
+                    try:
+                        detail = json.loads(text).get("detail", text)
+                    except (json.JSONDecodeError, AttributeError):
+                        detail = text
+                    raise ApiError(exc.code, detail) from None
+                time.sleep(wait)
+        raise AssertionError("unreachable")
 
     def _fetch(self, url: str, dest: Path) -> None:
         with urllib.request.urlopen(url, timeout=self.timeout) as res, dest.open("wb") as fh:
@@ -266,17 +295,23 @@ class Client:
         for f in entries:
             p = root / f["path"]
             paths.append(p)
-            if not (p.is_file() and (not f.get("sha256") or _sha256(p) == f["sha256"])):
+            if not (p.is_file() and (not f.get("sha256") or _patient(lambda: _sha256(p)) == f["sha256"])):
                 need.append(f)
         for f in self.links([f["key"] for f in need]):
             p = root / f["path"]
             p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.with_name(p.name + ".part")
-            self._fetch(f["url"], tmp)
-            if f.get("sha256") and _sha256(tmp) != f["sha256"]:
-                tmp.unlink()
-                raise ApiError(0, f"checksum mismatch: {f['path']}")
-            tmp.replace(p)
+            tmp = p.with_name(f"{p.name}.{uuid.uuid4().hex[:12]}.part")  # its own: another process may want this file too
+            try:
+                self._fetch(f["url"], tmp)
+                if f.get("sha256") and _sha256(tmp) != f["sha256"]:
+                    raise ApiError(0, f"checksum mismatch: {f['path']}")
+                try:
+                    _patient(lambda: tmp.replace(p))
+                except PermissionError:  # Windows: another process put the same file there and is still reading it
+                    if not (f.get("sha256") and p.is_file() and _patient(lambda: _sha256(p)) == f["sha256"]):
+                        raise
+            finally:
+                tmp.unlink(missing_ok=True)
             if progress:
                 print(f"{f['path']}  {f['bytes'] / 1e6:.1f} MB")
         return paths
