@@ -1,6 +1,6 @@
 # kalshieye
 
-Python client for Kalshi Eye: 340B+ rows of Kalshi, Polymarket and Limitless order books and trades, plus Coinbase, Kraken, CF Benchmarks and Chainlink, as daily Parquet for pandas or Polars.
+Python client for Kalshi Eye: 340B+ rows of Kalshi, Polymarket and Limitless order books and trades, plus Coinbase, Kraken, CF Benchmarks and Chainlink, as daily Parquet for pandas or Polars. It loads Kalshi markets into NautilusTrader and hftbacktest for backtests ([below](#backtest-in-nautilustrader-or-hftbacktest)).
 
 Kalshi: the order book (`book_l2`), 1-second top-10 book snapshots (`book_snap_1s`), top of book (`bbo`), one-minute bars (`bbo_1m`), `trades`, crypto spot (`spot`), and the reference tables (`markets`, `settlements`, `series`, `incidents`). Polymarket: `polymarket_l2`, `polymarket_trades`, `polymarket_fills`, `polymarket_markets`, `polymarket_resolved`. Limitless: `limitless_l2`, `limitless_trades`, `limitless_markets`. Coinbase: `coinbase_book`, `coinbase_trades`. Kraken: `kraken_book`, `kraken_trades`. CF Benchmarks: `cf_index`. Chainlink: `chainlink`. `replay_book` rebuilds Kalshi books from `book_l2`.
 
@@ -50,6 +50,94 @@ kx.csv(f["key"])
 - `bundle`, `csv`, and `replay` are built on the server the first time anyone asks, then cached. The client polls until each is ready, up to its `wait` seconds, and raises `ApiError` (504) if it is still building; call again later.
 - Nothing comes back cut short. `replay` walks every page (`next_offset`) and checks the totals; `bundles` asks for each 31-day zip in turn (`next_start_date`); `bundle` raises (413) for an event that needs more than one zip; `requests` returns every saved request, or the newest `limit`.
 - Errors raise `kalshieye.ApiError`. Use `err.code` to tell plan limits (`plan_required`, `history_limited`, `download_quota`) apart.
+- Past your plan's requests a minute, or while the server is busy, the client waits the `Retry-After` the server sends (when it is a minute or less, a few times) and goes on, rather than raising.
+
+## Backtest in NautilusTrader or hftbacktest
+
+`kalshieye.backtest` turns one Kalshi market's files into what a backtester reads: the full order book and trades in YES terms, the market's own price steps, its fee schedule and how it settled. It downloads what is missing, and works offline on a folder that already has the files, the free sample included.
+
+```bash
+pip install "kalshieye[nautilus]"       # Python 3.12 or later; or "kalshieye[hftbacktest]", Python 3.11 or later
+```
+
+```python
+from kalshieye.backtest import list_markets, load_market
+
+tickers = list_markets("KXBTC15M", "2026-10-25")          # closed that day and settled YES or NO, by close time
+m = load_market("KXBTC15M-26OCT251200-00", "2026-10-25")  # several days: load_market(ticker, first, last)
+m.tick, m.settlement_value, m.fee_type, m.gaps            # gaps: times the book wasn't fully seen
+m.valid_price(0.0555), m.valid_price(0.0555, up=True)     # 0.055, 0.056: the prices Kalshi accepts around it
+```
+
+Without an account, take one market series of the free sample from Hugging Face and run the same code:
+
+```bash
+pip install huggingface_hub
+hf download KalshiEye/kalshi-order-book-sample --repo-type dataset --local-dir . --include "kalshieye-data/*/date=2026-10-25/series=KXHIGHNY/*" "kalshieye-data/markets/*" "kalshieye-data/settlements/*" "kalshieye-data/incidents/*"
+```
+
+NautilusTrader: `add_markets` adds the venue, books, trades, Kalshi's fee and the settlement of each market.
+
+```python
+from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
+from nautilus_trader.config import LoggingConfig
+from nautilus_trader.model.enums import BookType, OrderSide, TimeInForce
+from nautilus_trader.model.objects import Price, Quantity
+from nautilus_trader.trading.strategy import Strategy
+
+from kalshieye.nautilus import KALSHI, add_markets, instrument_id
+
+
+class BuyOnce(Strategy):
+    """Shows the plumbing: 10 YES at the ask, five minutes before the close, held to settlement."""
+
+    def __init__(self, market):
+        super().__init__()
+        self.id_, self.at = instrument_id(market.ticker), market.close_ns - 300 * 10**9
+
+    def on_start(self):
+        self.subscribe_order_book_deltas(self.id_, BookType.L2_MBP)
+        self.clock.set_time_alert_ns("buy", self.at, self.buy)
+
+    def buy(self, _):
+        ask = self.cache.order_book(self.id_).best_ask_price()
+        if ask is not None:
+            self.submit_order(self.order_factory.limit(self.id_, OrderSide.BUY, Quantity(10, 2), ask,
+                                                       time_in_force=TimeInForce.IOC))
+
+
+engine = BacktestEngine(BacktestEngineConfig(logging=LoggingConfig(log_level="ERROR")))
+add_markets(engine, [m], starting_balance=1_000, latency_ms=50)
+engine.add_strategy(BuyOnce(m))
+engine.run()
+print(engine.trader.generate_account_report(KALSHI)["total"].iloc[-1])
+```
+
+hftbacktest (and pm-hftbacktest, which reads the same events): `to_hftbacktest` gives the event array. The fee and the payout are added after the run.
+
+```python
+from hftbacktest import BacktestAsset, HashMapMarketDepthBacktest
+
+events = m.to_hftbacktest()   # keep a reference: hftbacktest reads it in place
+asset = (
+    BacktestAsset().data(events).linear_asset(1.0).constant_order_latency(50_000_000, 50_000_000)
+    .risk_adverse_queue_model().no_partial_fill_exchange().trading_value_fee_model(0, 0)
+    .tick_size(m.tick).lot_size(0.01)
+)
+hbt = HashMapMarketDepthBacktest([asset])
+fees = m.fees()               # one for the whole run: it gives rounding back over an order's fills
+# ... your strategy, then for each fill: fees.fill(order_id, price, contracts, buy=True, maker=False)
+# and at the end: m.payout(contracts_held)
+```
+
+- Kalshi markets only. Prices keep every decimal Kalshi uses: many markets trade in tenths of a cent below 10¢ and above 90¢.
+- Fees follow Kalshi's published rounding for an account held with Kalshi directly. Through a broker: `balance_step=0.01`.
+- NautilusTrader walks the book, so use it for orders larger than the best price holds. hftbacktest doesn't: keep a taker order within the size at the best price. It is the one for resting orders, where the place in the queue decides.
+- In NautilusTrader a run stops with an error, rather than giving a wrong number, at a price between the market's steps (use `valid_price`), an order with an expiry (cancel it with `cancel_order` instead), an order sent after the close, or a fill the account can't pay for: leave room for the fee, and 1 − P a contract for YES sold that you don't hold. NautilusTrader itself checks P there, so above 50¢ it can deny a sale Kalshi would take. hftbacktest checks none of these.
+- Settlement money comes back at the close. Kalshi pays when the market settles: seconds later on crypto, hours on weather.
+- Block trades are left out: they are agreed off the book.
+- A fill in a backtest assumes your order changes nothing else in the market.
+- Rows carry the time our recorder received them. `to_hftbacktest(clock="venue")` puts Kalshi's own time on the exchange clock.
 
 ## Without an account
 
@@ -65,7 +153,6 @@ book = duckdb.sql("""
   SELECT * FROM 'hf://datasets/KalshiEye/kalshi-order-book-sample/kalshieye-data/book_l2/*/series=KXNFLGAME/*.parquet'
   WHERE ticker = 'KXNFLGAME-26OCT25GBDET-GB'
     AND ts_recv::TIMESTAMPTZ <= '2026-10-25 22:00:00+00'::TIMESTAMPTZ
-  ORDER BY ts_recv, seq
 """).df()
 
 *_, (ts, ticker, bids, asks) = replay_book(book, levels=3)
