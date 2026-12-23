@@ -73,7 +73,9 @@ Without an account, take one market series of the free sample from Hugging Face 
 
 ```bash
 pip install huggingface_hub
-hf download KalshiEye/kalshi-order-book-sample --repo-type dataset --local-dir . --include "kalshieye-data/*/date=2026-10-25/series=KXHIGHNY/*" "kalshieye-data/markets/*" "kalshieye-data/settlements/*" "kalshieye-data/incidents/*"
+hf download KalshiEye/kalshi-order-book-sample --repo-type dataset --local-dir . \
+  --include "kalshieye-data/*/date=2026-10-25/series=KXHIGHNY/*" --include "kalshieye-data/markets/*" \
+  --include "kalshieye-data/settlements/*" --include "kalshieye-data/incidents/*"
 ```
 
 NautilusTrader: `add_markets` adds the venue, books, trades, Kalshi's fee and the settlement of each market.
